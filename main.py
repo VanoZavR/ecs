@@ -5,49 +5,49 @@ import threading
 
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import (
-    HTMLResponse,
+    Response,
     StreamingResponse,
-    JSONResponse,
-    Response
+    HTMLResponse,
 )
 
 app = FastAPI(title="ESP32 Camera Relay")
 
-# ============================================================
 # НАСТРОЙКИ
-# ============================================================
 
 STREAM_SECRET = os.getenv("STREAM_SECRET", "change_me")
 
 MAX_FRAME_SIZE = 2 * 1024 * 1024
 
-# ============================================================
-# ХРАНИЛИЩЕ ПОСЛЕДНЕГО КАДРА
-# ============================================================
+# ПОСЛЕДНИЙ КАДР
 
 latest_frame = None
 latest_frame_time = 0.0
 
 frame_lock = threading.Lock()
 
-
-# ============================================================
-# ПРОВЕРКА СЕКРЕТА
-# ============================================================
+# ПРОВЕРКА КЛЮЧА
 
 def check_secret(key: str | None):
 
-    if not key or key != STREAM_SECRET:
+    if key != STREAM_SECRET:
         raise HTTPException(
             status_code=403,
             detail="Forbidden"
         )
 
+# HEALTH
 
-# ============================================================
-# ESP32 → RENDER
+@app.get("/health")
+async def health():
+
+    return {
+        "status": "ok",
+        "service": "ESP32 Camera Relay"
+    }
+
+
+# ESP32 -> RENDER
 # POST /upload
-# ============================================================
 
 @app.post("/upload")
 async def upload_frame(
@@ -75,28 +75,31 @@ async def upload_frame(
         )
 
     # Проверяем JPEG
-    if not data.startswith(b"\xff\xd8"):
+    if len(data) < 4 or data[0:2] != b"\xff\xd8":
         raise HTTPException(
             status_code=400,
             detail="Not a JPEG image"
         )
 
-    with frame_lock:
+    if data[-2:] != b"\xff\xd9":
+        raise HTTPException(
+            status_code=400,
+            detail="Incomplete JPEG image"
+        )
 
+    now = time.time()
+
+    with frame_lock:
         latest_frame = data
-        latest_frame_time = time.time()
+        latest_frame_time = now
 
     return {
         "status": "ok",
         "size": len(data),
-        "timestamp": latest_frame_time
+        "timestamp": now
     }
 
-
-# ============================================================
 # STATUS
-# GET /status
-# ============================================================
 
 @app.get("/status")
 async def status(
@@ -108,17 +111,12 @@ async def status(
     with frame_lock:
 
         has_frame = latest_frame is not None
+        frame_size = len(latest_frame) if latest_frame else 0
 
-        if latest_frame_time > 0:
+        if latest_frame_time:
             age = time.time() - latest_frame_time
         else:
             age = None
-
-        frame_size = (
-            len(latest_frame)
-            if latest_frame is not None
-            else 0
-        )
 
     return {
         "server": "online",
@@ -127,14 +125,11 @@ async def status(
         "last_frame_seconds_ago": age
     }
 
-
-# ============================================================
 # SNAPSHOT
 # GET /snapshot
 #
-# Возвращает один JPEG.
-# Это отдельный диагностический endpoint.
-# ============================================================
+# Возвращает последний JPEG.
+# Это самый простой и надёжный способ проверки.
 
 @app.get("/snapshot")
 async def snapshot(
@@ -148,70 +143,66 @@ async def snapshot(
         if latest_frame is None:
             raise HTTPException(
                 status_code=404,
-                detail="No frame received yet"
+                detail="No frame available"
             )
 
-        frame = bytes(latest_frame)
+        frame = latest_frame
 
     return Response(
         content=frame,
         media_type="image/jpeg",
         headers={
             "Cache-Control": "no-cache, no-store, must-revalidate",
-            "Pragma": "no-cache"
+            "Pragma": "no-cache",
+            "Expires": "0"
         }
     )
 
-
-# ============================================================
-# MJPEG STREAM GENERATOR
-# ============================================================
+# MJPEG GENERATOR
 
 async def generate_stream():
 
-    last_frame_time_sent = 0.0
+    last_sent_timestamp = 0.0
 
     while True:
 
         with frame_lock:
 
             frame = latest_frame
-            frame_time = latest_frame_time
+            frame_timestamp = latest_frame_time
 
-            if frame is not None:
-                frame = bytes(frame)
-
-        # Если появился новый кадр
+        # Пока нового кадра нет — ждём
         if (
-            frame is not None
-            and frame_time != last_frame_time_sent
+            frame is None
+            or frame_timestamp == last_sent_timestamp
         ):
 
-            last_frame_time_sent = frame_time
+            await asyncio.sleep(0.03)
+            continue
 
-            header = (
-                b"--frame\r\n"
-                b"Content-Type: image/jpeg\r\n"
-                b"Content-Length: "
-                + str(len(frame)).encode()
-                + b"\r\n"
-                b"Cache-Control: no-cache\r\n"
-                b"\r\n"
-            )
+        last_sent_timestamp = frame_timestamp
 
-            yield header
-            yield frame
-            yield b"\r\n"
+        # Формируем один MJPEG frame
+        header = (
+            b"--frame\r\n"
+            b"Content-Type: image/jpeg\r\n"
+            b"Content-Length: "
+            + str(len(frame)).encode()
+            + b"\r\n"
+            b"\r\n"
+        )
 
-        else:
+        yield header
+        yield frame
+        yield b"\r\n"
 
-            await asyncio.sleep(0.05)
+        # Небольшая пауза.
+        # Реальная частота всё равно ограничена
+        # скоростью отправки ESP32.
+        await asyncio.sleep(0.01)
 
-
-# ============================================================
-# MJPEG STREAM
+# STREAM
 # GET /stream
-# ============================================================
 
 @app.get("/stream")
 async def stream(
@@ -226,15 +217,12 @@ async def stream(
         headers={
             "Cache-Control": "no-cache, no-store, must-revalidate",
             "Pragma": "no-cache",
-            "Connection": "keep-alive"
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no"
         }
     )
 
-
-# ============================================================
-# ГЛАВНАЯ СТРАНИЦА
-# GET /
-# ============================================================
+# WEB PAGE
 
 @app.get("/", response_class=HTMLResponse)
 async def index(
@@ -242,12 +230,6 @@ async def index(
 ):
 
     check_secret(key)
-
-    stream_url = f"/stream?key={key}"
-
-    snapshot_url = f"/snapshot?key={key}"
-
-    status_url = f"/status?key={key}"
 
     return f"""
 <!DOCTYPE html>
@@ -258,51 +240,48 @@ async def index(
 
 <meta charset="UTF-8">
 
-<meta
-    name="viewport"
-    content="width=device-width, initial-scale=1"
->
+<meta name="viewport"
+      content="width=device-width, initial-scale=1">
 
-<title>ESP32 Camera</title>
+<title>ESP32 Video Baby Monitor</title>
 
 <style>
 
-body {{
+html, body {{
+    margin: 0;
+    padding: 0;
     background: #111;
     color: white;
     font-family: Arial, sans-serif;
+}}
+
+body {{
     text-align: center;
-    margin: 0;
     padding: 15px;
 }}
 
 h1 {{
     font-size: 22px;
+    margin-bottom: 15px;
 }}
 
 .camera {{
+    display: block;
     width: 100%;
     max-width: 640px;
     height: auto;
-    display: block;
-    margin: 15px auto;
-    background: #000;
+    margin: auto;
+    border-radius: 8px;
 }}
 
-.button {{
-    display: inline-block;
-    padding: 10px 15px;
-    margin: 5px;
-    background: #333;
-    color: white;
-    text-decoration: none;
-    border-radius: 6px;
-}}
-
-.status {{
+.info {{
     margin-top: 15px;
-    color: #00ff00;
-    font-family: monospace;
+    color: #aaa;
+    font-size: 14px;
+}}
+
+.online {{
+    color: #00ff66;
 }}
 
 </style>
@@ -311,34 +290,22 @@ h1 {{
 
 <body>
 
-<h1>ESP32-S3 Camera</h1>
+<h1>ESP32 Video Baby Monitor</h1>
 
 <img
     class="camera"
-    src="{stream_url}"
+    src="/stream?key={key}"
 >
 
-<div class="status">
-    Camera relay online
-</div>
+<div class="info">
 
-<div>
+    <div class="online">
+        ● Camera relay online
+    </div>
 
-<a
-    class="button"
-    href="{snapshot_url}"
-    target="_blank"
->
-    Snapshot
-</a>
-
-<a
-    class="button"
-    href="{status_url}"
-    target="_blank"
->
-    Status
-</a>
+    <div>
+        OV5640 / 320x240 / MJPEG
+    </div>
 
 </div>
 
@@ -347,19 +314,18 @@ h1 {{
 </html>
 """
 
+# STARTUP
 
-# ============================================================
-# HEALTH CHECK
-# GET /health
-#
-# Этот endpoint НЕ требует secret.
-# Render сможет использовать его для проверки сервера.
-# ============================================================
+@app.on_event("startup")
+async def startup_event():
 
-@app.get("/health")
-async def health():
-
-    return {
-        "status": "ok",
-        "service": "ESP32 Camera Relay"
-    }
+    print("=" * 50)
+    print("ESP32 CAMERA RELAY")
+    print("=" * 50)
+    print("Server started")
+    print("Upload endpoint : /upload")
+    print("Snapshot        : /snapshot")
+    print("Stream          : /stream")
+    print("Status          : /status")
+    print("Health          : /health")
+    print("=" * 50)
