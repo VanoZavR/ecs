@@ -1,30 +1,31 @@
 import asyncio
+import json
 import os
 import time
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
 
+app = FastAPI(title="ESP32 Video + Audio Baby Monitor")
 
-app = FastAPI(title="ESP32 Camera Relay")
-
-# Set the real value only in Render Environment Variables.
 STREAM_SECRET = os.getenv("STREAM_SECRET", "change_me")
 MAX_FRAME_SIZE = 2 * 1024 * 1024
+MAX_AUDIO_CHUNK_SIZE = 8192
+AUDIO_SAMPLE_RATE = 8000
 
 latest_frame: Optional[bytes] = None
-latest_frame_time = 0.0
 latest_frame_sequence = 0
+latest_frame_time = 0.0
 frame_condition = asyncio.Condition()
 
-uploads_ok = 0
-uploads_rejected = 0
-http_uploads = 0
-websocket_uploads = 0
-active_websockets = 0
-last_upload_process_ms = 0.0
-max_upload_process_ms = 0.0
+latest_audio: Optional[bytes] = None
+latest_audio_sequence = 0
+audio_condition = asyncio.Condition()
+
+video_uploads = 0
+audio_uploads = 0
+audio_rejected = 0
 
 
 def check_secret(key: Optional[str]) -> None:
@@ -36,146 +37,112 @@ def is_valid_jpeg(data: bytes) -> bool:
     return len(data) >= 4 and data[:2] == b"\xff\xd8" and data[-2:] == b"\xff\xd9"
 
 
-def no_cache_headers() -> dict[str, str]:
-    return {
-        "Cache-Control": "no-cache, no-store, must-revalidate",
-        "Pragma": "no-cache",
-        "Expires": "0",
-    }
+def no_cache() -> dict[str, str]:
+    return {"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0"}
 
 
-async def publish_frame(data: bytes) -> float:
-    """Replace the last frame and wake viewers. Returns server work time."""
-    global latest_frame, latest_frame_time, latest_frame_sequence
-    global uploads_ok, last_upload_process_ms, max_upload_process_ms
+@app.get("/health")
+async def health():
+    return {"status": "ok", "service": "ESP32 Video + Audio Baby Monitor"}
 
-    started = time.perf_counter()
+
+@app.post("/upload", response_class=Response)
+async def upload_video(request: Request, key: Optional[str] = None):
+    """Current HTTP camera endpoint. It stays unchanged for the proven video path."""
+    global latest_frame, latest_frame_sequence, latest_frame_time, video_uploads
+    check_secret(key)
+    data = await request.body()
+    if not data:
+        raise HTTPException(status_code=400, detail="Empty frame")
+    if len(data) > MAX_FRAME_SIZE:
+        raise HTTPException(status_code=413, detail="Frame too large")
+    if not is_valid_jpeg(data):
+        raise HTTPException(status_code=400, detail="Invalid JPEG")
     async with frame_condition:
         latest_frame = data
         latest_frame_time = time.time()
         latest_frame_sequence += 1
         frame_condition.notify_all()
-
-    last_upload_process_ms = (time.perf_counter() - started) * 1000
-    max_upload_process_ms = max(max_upload_process_ms, last_upload_process_ms)
-    uploads_ok += 1
-    return last_upload_process_ms
+    video_uploads += 1
+    return Response(status_code=200, content=b"")
 
 
-@app.get("/health")
-async def health():
-    return {"status": "ok", "service": "ESP32 Camera Relay"}
-
-
-# HTTP upload remains available as a known-good fallback.
-@app.post("/upload", response_class=Response)
-async def upload_frame(request: Request, key: Optional[str] = None):
-    global uploads_rejected, http_uploads
+@app.post("/audio", response_class=Response)
+async def upload_audio(request: Request, key: Optional[str] = None):
+    """Receives signed 16-bit little-endian PCM, 8 kHz, mono audio chunks."""
+    global latest_audio, latest_audio_sequence, audio_uploads, audio_rejected
     check_secret(key)
-
-    declared_size = request.headers.get("content-length")
-    if declared_size:
-        try:
-            if int(declared_size) > MAX_FRAME_SIZE:
-                uploads_rejected += 1
-                raise HTTPException(status_code=413, detail="Frame too large")
-        except ValueError:
-            uploads_rejected += 1
-            raise HTTPException(status_code=400, detail="Invalid Content-Length")
-
     data = await request.body()
-    if not data:
-        uploads_rejected += 1
-        raise HTTPException(status_code=400, detail="Empty frame")
-    if len(data) > MAX_FRAME_SIZE:
-        uploads_rejected += 1
-        raise HTTPException(status_code=413, detail="Frame too large")
-    if not is_valid_jpeg(data):
-        uploads_rejected += 1
-        raise HTTPException(status_code=400, detail="Invalid JPEG")
-
-    process_ms = await publish_frame(data)
-    http_uploads += 1
-    return Response(status_code=200, content=b"",
-                    headers={"X-Upload-Process-Ms": f"{process_ms:.2f}"})
+    if not data or len(data) > MAX_AUDIO_CHUNK_SIZE or len(data) % 2:
+        audio_rejected += 1
+        raise HTTPException(status_code=400, detail="Invalid PCM chunk")
+    async with audio_condition:
+        # Keep only the newest chunk. If a phone/network lags, old audio is
+        # discarded rather than played late.
+        latest_audio = data
+        latest_audio_sequence += 1
+        audio_condition.notify_all()
+    audio_uploads += 1
+    return Response(status_code=200, content=b"")
 
 
-@app.websocket("/ws")
-async def websocket_upload(websocket: WebSocket):
-    """ESP32 sends each JPEG as one binary WebSocket message.
-
-    No per-frame application response is sent. TCP/TLS backpressure still
-    protects the server; the ESP32 only sends one complete frame at a time.
-    """
-    global uploads_rejected, websocket_uploads, active_websockets
-
-    if websocket.query_params.get("key") != STREAM_SECRET:
-        await websocket.close(code=1008, reason="Forbidden")
-        return
-
-    await websocket.accept()
-    active_websockets += 1
-    try:
-        while True:
-            data = await websocket.receive_bytes()
-            if len(data) > MAX_FRAME_SIZE or not is_valid_jpeg(data):
-                uploads_rejected += 1
-                # Bad frame is ignored. The existing connection stays usable.
-                continue
-            await publish_frame(data)
-            websocket_uploads += 1
-    except WebSocketDisconnect:
-        pass
-    finally:
-        active_websockets = max(0, active_websockets - 1)
+@app.get("/audio")
+async def get_audio(after: int = 0, key: Optional[str] = None):
+    """Long-poll the newest PCM chunk for the browser's Web Audio player."""
+    check_secret(key)
+    async with audio_condition:
+        try:
+            await asyncio.wait_for(
+                audio_condition.wait_for(lambda: latest_audio is not None and latest_audio_sequence != after),
+                timeout=12,
+            )
+        except asyncio.TimeoutError:
+            return Response(status_code=204, headers=no_cache())
+        data = latest_audio
+        sequence = latest_audio_sequence
+    return Response(
+        content=data,
+        media_type="application/octet-stream",
+        headers={
+            **no_cache(),
+            "X-Audio-Sequence": str(sequence),
+            "X-Audio-Sample-Rate": str(AUDIO_SAMPLE_RATE),
+            "X-Audio-Format": "s16le-mono",
+        },
+    )
 
 
 @app.get("/status")
 async def status(key: Optional[str] = None):
     check_secret(key)
-    frame = latest_frame
-    age = time.time() - latest_frame_time if latest_frame_time else None
     return {
         "server": "online",
-        "has_frame": frame is not None,
-        "frame_size_bytes": len(frame) if frame else 0,
-        "last_frame_seconds_ago": age,
-        "uploads_ok": uploads_ok,
-        "http_uploads": http_uploads,
-        "websocket_uploads": websocket_uploads,
-        "uploads_rejected": uploads_rejected,
-        "active_websockets": active_websockets,
-        "last_upload_process_ms": round(last_upload_process_ms, 2),
-        "max_upload_process_ms": round(max_upload_process_ms, 2),
+        "has_frame": latest_frame is not None,
+        "frame_size_bytes": len(latest_frame) if latest_frame else 0,
+        "last_frame_seconds_ago": time.time() - latest_frame_time if latest_frame_time else None,
+        "video_uploads": video_uploads,
+        "audio_uploads": audio_uploads,
+        "audio_rejected": audio_rejected,
+        "audio_sample_rate_hz": AUDIO_SAMPLE_RATE,
     }
 
 
 @app.get("/snapshot")
 async def snapshot(key: Optional[str] = None):
     check_secret(key)
-    frame = latest_frame
-    if frame is None:
+    if latest_frame is None:
         raise HTTPException(status_code=404, detail="No frame available")
-    return Response(content=frame, media_type="image/jpeg", headers=no_cache_headers())
+    return Response(content=latest_frame, media_type="image/jpeg", headers=no_cache())
 
 
 async def generate_stream():
-    last_sent_sequence = 0
+    last_sequence = 0
     while True:
         async with frame_condition:
-            await frame_condition.wait_for(
-                lambda: latest_frame is not None
-                and latest_frame_sequence != last_sent_sequence
-            )
+            await frame_condition.wait_for(lambda: latest_frame is not None and latest_frame_sequence != last_sequence)
             frame = latest_frame
-            sequence = latest_frame_sequence
-
-        last_sent_sequence = sequence
-        yield (
-            b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
-            + str(len(frame)).encode("ascii")
-            + b"\r\n\r\n"
-        )
+            last_sequence = latest_frame_sequence
+        yield b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(frame)).encode() + b"\r\n\r\n"
         yield frame
         yield b"\r\n"
 
@@ -186,29 +153,48 @@ async def stream(key: Optional[str] = None):
     return StreamingResponse(
         generate_stream(),
         media_type="multipart/x-mixed-replace; boundary=frame",
-        headers={**no_cache_headers(), "X-Accel-Buffering": "no"},
+        headers={**no_cache(), "X-Accel-Buffering": "no"},
     )
 
 
 @app.get("/", response_class=HTMLResponse)
 async def index(key: Optional[str] = None):
     check_secret(key)
+    key_json = json.dumps(key)
     return f"""<!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ESP32 Video Baby Monitor</title>
-<style>html,body{{margin:0;background:#111;color:#fff;font-family:Arial,sans-serif}}body{{text-align:center;padding:15px}}h1{{font-size:22px}}.camera{{display:block;width:100%;max-width:640px;height:auto;margin:auto;border-radius:8px}}.info{{margin-top:15px;color:#aaa;font-size:14px}}.online{{color:#00ff66}}</style>
+<style>html,body{{margin:0;background:#111;color:#fff;font-family:Arial,sans-serif}}body{{text-align:center;padding:15px}}h1{{font-size:22px}}.camera{{display:block;width:100%;max-width:640px;margin:auto;border-radius:8px}}button{{margin:16px;padding:12px 18px;font-size:16px;border:0;border-radius:8px;background:#00a85a;color:#fff}}#audioState{{color:#aaa;font-size:14px}}</style>
 </head><body><h1>ESP32 Video Baby Monitor</h1>
 <img class="camera" src="/stream?key={key}" alt="Camera stream">
-<div class="info"><div class="online">● Camera relay online</div><div>OV5640 / 320×240 / MJPEG over WebSocket relay</div></div>
-</body></html>"""
+<button id="audioButton">Включить звук</button><div id="audioState">Звук выключен</div>
+<script>
+const key = {key_json}; let context, nextPlay = 0, sequence = 0, running = false;
+function playPcm(buffer) {{
+  const input = new Int16Array(buffer); const audio = context.createBuffer(1, input.length, 8000);
+  const channel = audio.getChannelData(0); for (let i = 0; i < input.length; i++) channel[i] = input[i] / 32768;
+  const source = context.createBufferSource(); source.buffer = audio; source.connect(context.destination);
+  const now = context.currentTime; if (nextPlay < now + 0.18) nextPlay = now + 0.18;
+  source.start(nextPlay); nextPlay += audio.duration;
+}}
+async function receiveAudio() {{
+  while (running) {{
+    try {{
+      const response = await fetch(`/audio?key=${{encodeURIComponent(key)}}&after=${{sequence}}`, {{cache:"no-store"}});
+      if (response.status === 204) continue;
+      if (!response.ok) throw new Error(`HTTP ${{response.status}}`);
+      sequence = Number(response.headers.get("X-Audio-Sequence")); playPcm(await response.arrayBuffer());
+      document.getElementById("audioState").textContent = "Звук подключён";
+    }} catch (error) {{ document.getElementById("audioState").textContent = "Ошибка звука: " + error; await new Promise(r => setTimeout(r, 1000)); }}
+  }}
+}}
+document.getElementById("audioButton").onclick = async () => {{
+  if (running) return; context = new (window.AudioContext || window.webkitAudioContext)({{sampleRate:8000}}); await context.resume(); running = true;
+  document.getElementById("audioButton").textContent = "Звук включён"; receiveAudio();
+}};
+</script></body></html>"""
 
 
 @app.on_event("startup")
-async def startup_event():
-    print("=" * 52)
-    print("ESP32 CAMERA RELAY: HTTP fallback + WebSocket upload")
-    print("HTTP upload : /upload")
-    print("WS upload   : /ws")
-    print("Viewer      : /stream")
-    print("Diagnostics : /status")
-    print("=" * 52)
+async def startup():
+    print("ESP32 BABY MONITOR: video HTTP + audio PCM relay")
