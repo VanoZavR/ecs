@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import time
+from collections import deque
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Request
@@ -13,6 +14,7 @@ STREAM_SECRET = os.getenv("STREAM_SECRET", "change_me")
 MAX_FRAME_SIZE = 2 * 1024 * 1024
 MAX_AUDIO_CHUNK_SIZE = 8192
 AUDIO_SAMPLE_RATE = 8000
+TALK_QUEUE_MAX = 10  # at most two seconds of talkback audio
 
 latest_frame: Optional[bytes] = None
 latest_frame_sequence = 0
@@ -23,9 +25,17 @@ latest_audio: Optional[bytes] = None
 latest_audio_sequence = 0
 audio_condition = asyncio.Condition()
 
+# Phone -> ESP32 talkback. This is a bounded FIFO so speech stays in order,
+# but an old network backlog is dropped instead of being heard late.
+talk_queue: deque[tuple[int, bytes]] = deque()
+talk_sequence = 0
+talk_condition = asyncio.Condition()
+
 video_uploads = 0
 audio_uploads = 0
 audio_rejected = 0
+talk_uploads = 0
+talk_dropped = 0
 
 
 def check_secret(key: Optional[str]) -> None:
@@ -112,6 +122,45 @@ async def get_audio(after: int = 0, key: Optional[str] = None):
     )
 
 
+@app.post("/talk", response_class=Response)
+async def upload_talk(request: Request, key: Optional[str] = None):
+    """Phone microphone -> bounded PCM queue for the ESP32 speaker."""
+    global talk_sequence, talk_uploads, talk_dropped
+    check_secret(key)
+    data = await request.body()
+    if not data or len(data) > MAX_AUDIO_CHUNK_SIZE or len(data) % 2:
+        raise HTTPException(status_code=400, detail="Invalid talkback PCM chunk")
+    async with talk_condition:
+        talk_sequence += 1
+        if len(talk_queue) >= TALK_QUEUE_MAX:
+            talk_queue.popleft()
+            talk_dropped += 1
+        talk_queue.append((talk_sequence, data))
+        talk_condition.notify_all()
+    talk_uploads += 1
+    return Response(status_code=200, content=b"")
+
+
+@app.get("/talk")
+async def get_talk(after: int = 0, key: Optional[str] = None):
+    """ESP32 polls the next queued PCM fragment in chronological order."""
+    check_secret(key)
+    async with talk_condition:
+        try:
+            await asyncio.wait_for(
+                talk_condition.wait_for(lambda: any(sequence > after for sequence, _ in talk_queue)),
+                timeout=12,
+            )
+        except asyncio.TimeoutError:
+            return Response(status_code=204, headers=no_cache())
+        sequence, data = next(item for item in talk_queue if item[0] > after)
+    return Response(
+        content=data,
+        media_type="application/octet-stream",
+        headers={**no_cache(), "X-Talk-Sequence": str(sequence), "X-Audio-Format": "s16le-mono"},
+    )
+
+
 @app.get("/status")
 async def status(key: Optional[str] = None):
     check_secret(key)
@@ -124,6 +173,9 @@ async def status(key: Optional[str] = None):
         "audio_uploads": audio_uploads,
         "audio_rejected": audio_rejected,
         "audio_sample_rate_hz": AUDIO_SAMPLE_RATE,
+        "talk_uploads": talk_uploads,
+        "talk_queue": len(talk_queue),
+        "talk_dropped": talk_dropped,
     }
 
 
@@ -167,7 +219,7 @@ async def index(key: Optional[str] = None):
 <style>html,body{{margin:0;background:#111;color:#fff;font-family:Arial,sans-serif}}body{{text-align:center;padding:15px}}h1{{font-size:22px}}.camera{{display:block;width:100%;max-width:640px;margin:auto;border-radius:8px}}button{{margin:16px;padding:12px 18px;font-size:16px;border:0;border-radius:8px;background:#00a85a;color:#fff}}#audioState{{color:#aaa;font-size:14px}}</style>
 </head><body><h1>ESP32 Video Baby Monitor</h1>
 <img class="camera" src="/stream?key={key}" alt="Camera stream">
-<button id="audioButton">Включить звук</button><div id="audioState">Звук выключен</div>
+<button id="audioButton">Включить звук</button><button id="talkButton">Говорить няне</button><div id="audioState">Звук выключен</div>
 <script>
 const key = {key_json}; let context, nextPlay = 0, sequence = 0, running = false;
 function playPcm(buffer) {{
@@ -192,9 +244,36 @@ document.getElementById("audioButton").onclick = async () => {{
   if (running) return; context = new (window.AudioContext || window.webkitAudioContext)({{sampleRate:8000}}); await context.resume(); running = true;
   document.getElementById("audioButton").textContent = "Звук включён"; receiveAudio();
 }};
+let talking = false, talkContext, talkSource, talkProcessor, talkStream, talkSamples = [], talkBusy = false;
+function downsampleTo8k(input, sourceRate) {{
+  const ratio = sourceRate / 8000, out = new Int16Array(Math.floor(input.length / ratio));
+  for (let i = 0; i < out.length; i++) {{
+    const start = Math.floor(i * ratio), end = Math.min(input.length, Math.floor((i + 1) * ratio));
+    let sum = 0; for (let j = start; j < end; j++) sum += input[j];
+    out[i] = Math.max(-32768, Math.min(32767, Math.round((sum / Math.max(1, end - start)) * 32767)));
+  }} return out;
+}}
+async function sendTalk(samples) {{
+  if (talkBusy) return; talkBusy = true;
+  try {{ await fetch(`/talk?key=${{encodeURIComponent(key)}}`, {{method:"POST", headers:{{"Content-Type":"application/octet-stream"}}, body:samples.buffer}}); }}
+  finally {{ talkBusy = false; }}
+}}
+document.getElementById("talkButton").onclick = async () => {{
+  const button = document.getElementById("talkButton");
+  if (talking) {{ talking = false; talkProcessor.disconnect(); talkSource.disconnect(); talkStream.getTracks().forEach(t => t.stop()); button.textContent = "Говорить няне"; return; }}
+  talkStream = await navigator.mediaDevices.getUserMedia({{audio:{{echoCancellation:true,noiseSuppression:true,autoGainControl:true}}}});
+  talkContext = new (window.AudioContext || window.webkitAudioContext)(); await talkContext.resume();
+  talkSource = talkContext.createMediaStreamSource(talkStream); talkProcessor = talkContext.createScriptProcessor(4096, 1, 1);
+  talkProcessor.onaudioprocess = event => {{
+    const pcm = downsampleTo8k(event.inputBuffer.getChannelData(0), talkContext.sampleRate);
+    for (const sample of pcm) talkSamples.push(sample);
+    while (talkSamples.length >= 1600) sendTalk(new Int16Array(talkSamples.splice(0, 1600)));
+  }};
+  talkSource.connect(talkProcessor); talkProcessor.connect(talkContext.destination); talking = true; button.textContent = "Остановить разговор";
+}};
 </script></body></html>"""
 
 
 @app.on_event("startup")
 async def startup():
-    print("ESP32 BABY MONITOR: video HTTP + audio PCM relay")
+    print("ESP32 BABY MONITOR: video, audio and phone talkback relay")
