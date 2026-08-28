@@ -216,17 +216,18 @@ async def index(key: Optional[str] = None):
     return f"""<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ESP32 Video Baby Monitor</title>
-<style>html,body{{margin:0;background:#111;color:#fff;font-family:Arial,sans-serif}}body{{text-align:center;padding:15px}}h1{{font-size:22px}}.camera{{display:block;width:100%;max-width:640px;margin:auto;border-radius:8px}}button{{margin:16px;padding:12px 18px;font-size:16px;border:0;border-radius:8px;background:#00a85a;color:#fff}}#audioState{{color:#aaa;font-size:14px}}</style>
+<style>html,body{{margin:0;background:#111;color:#fff;font-family:Arial,sans-serif}}body{{text-align:center;padding:15px}}h1{{font-size:22px}}.camera{{display:block;width:100%;max-width:640px;margin:auto;border-radius:8px}}button{{margin:12px 5px;padding:12px 18px;font-size:16px;border:0;border-radius:8px;background:#00a85a;color:#fff}}input{{width:180px}}#audioState{{color:#aaa;font-size:14px}}</style>
 </head><body><h1>ESP32 Video Baby Monitor</h1>
 <img class="camera" src="/stream?key={key}" alt="Camera stream">
-<button id="audioButton">Включить звук</button><button id="talkButton">Говорить няне</button><div id="audioState">Звук выключен</div>
+<button id="audioButton">Включить звук</button><button id="talkButton">Говорить няне</button><br>
+<label>Громкость: <input id="volume" type="range" min="0" max="100" value="80"></label><div id="audioState">Звук выключен</div>
 <script>
-const key = {key_json}; let context, nextPlay = 0, sequence = 0, running = false;
+const key = {key_json}; let context, playGain, nextPlay = 0, sequence = 0, running = false;
 function playPcm(buffer) {{
   const input = new Int16Array(buffer); const audio = context.createBuffer(1, input.length, 8000);
   const channel = audio.getChannelData(0); for (let i = 0; i < input.length; i++) channel[i] = input[i] / 32768;
-  const source = context.createBufferSource(); source.buffer = audio; source.connect(context.destination);
-  const now = context.currentTime; if (nextPlay < now + 0.18) nextPlay = now + 0.18;
+  const source = context.createBufferSource(); source.buffer = audio; source.connect(playGain);
+  const now = context.currentTime; if (nextPlay < now + 0.45) nextPlay = now + 0.45;
   source.start(nextPlay); nextPlay += audio.duration;
 }}
 async function receiveAudio() {{
@@ -241,10 +242,13 @@ async function receiveAudio() {{
   }}
 }}
 document.getElementById("audioButton").onclick = async () => {{
-  if (running) return; context = new (window.AudioContext || window.webkitAudioContext)({{sampleRate:8000}}); await context.resume(); running = true;
-  document.getElementById("audioButton").textContent = "Звук включён"; receiveAudio();
+  const button = document.getElementById("audioButton");
+  if (running) {{ running = false; await context.close(); button.textContent = "Включить звук"; document.getElementById("audioState").textContent = "Звук выключен"; return; }}
+  context = new (window.AudioContext || window.webkitAudioContext)({{sampleRate:8000}}); playGain = context.createGain(); playGain.connect(context.destination); playGain.gain.value = document.getElementById("volume").value / 100;
+  await context.resume(); nextPlay = 0; running = true; button.textContent = "Выключить звук"; receiveAudio();
 }};
-let talking = false, talkContext, talkSource, talkProcessor, talkStream, talkSamples = [], talkBusy = false;
+document.getElementById("volume").oninput = event => {{ if (playGain) playGain.gain.value = event.target.value / 100; }};
+let talking = false, talkContext, talkSource, talkProcessor, talkMute, talkStream, talkSamples = [], talkBusy = false;
 function downsampleTo8k(input, sourceRate) {{
   const ratio = sourceRate / 8000, out = new Int16Array(Math.floor(input.length / ratio));
   for (let i = 0; i < out.length; i++) {{
@@ -260,7 +264,7 @@ async function sendTalk(samples) {{
 }}
 document.getElementById("talkButton").onclick = async () => {{
   const button = document.getElementById("talkButton");
-  if (talking) {{ talking = false; talkProcessor.disconnect(); talkSource.disconnect(); talkStream.getTracks().forEach(t => t.stop()); button.textContent = "Говорить няне"; return; }}
+  if (talking) {{ talking = false; talkProcessor.disconnect(); talkSource.disconnect(); talkMute.disconnect(); talkStream.getTracks().forEach(t => t.stop()); await talkContext.close(); button.textContent = "Говорить няне"; return; }}
   talkStream = await navigator.mediaDevices.getUserMedia({{audio:{{echoCancellation:true,noiseSuppression:true,autoGainControl:true}}}});
   talkContext = new (window.AudioContext || window.webkitAudioContext)(); await talkContext.resume();
   talkSource = talkContext.createMediaStreamSource(talkStream); talkProcessor = talkContext.createScriptProcessor(4096, 1, 1);
@@ -269,7 +273,7 @@ document.getElementById("talkButton").onclick = async () => {{
     for (const sample of pcm) talkSamples.push(sample);
     while (talkSamples.length >= 1600) sendTalk(new Int16Array(talkSamples.splice(0, 1600)));
   }};
-  talkSource.connect(talkProcessor); talkProcessor.connect(talkContext.destination); talking = true; button.textContent = "Остановить разговор";
+  talkMute = talkContext.createGain(); talkMute.gain.value = 0; talkSource.connect(talkProcessor); talkProcessor.connect(talkMute); talkMute.connect(talkContext.destination); talking = true; button.textContent = "Остановить разговор";
 }};
 </script></body></html>"""
 
