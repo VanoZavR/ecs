@@ -51,6 +51,19 @@ def no_cache() -> dict[str, str]:
     return {"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0"}
 
 
+def collect_talk(after: int, max_bytes: int = 6400) -> tuple[bytes, int]:
+    output = bytearray()
+    last_sequence = after
+    for sequence, chunk in talk_queue:
+        if sequence <= after:
+            continue
+        if output and len(output) + len(chunk) > max_bytes:
+            break
+        output.extend(chunk)
+        last_sequence = sequence
+    return bytes(output), last_sequence
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok", "service": "ESP32 Video + Audio Baby Monitor"}
@@ -76,22 +89,10 @@ async def upload_video(request: Request, key: Optional[str] = None):
     video_uploads += 1
     return Response(status_code=200, content=b"")
 
-def collect_talk(after: int, max_bytes: int = 6400) -> tuple[bytes, int]:
-    """Склеивает ещё не отданные фрагменты речи с телефона (по порядку)."""
-    out = bytearray()
-    last = after
-    for sequence, chunk in talk_queue:
-        if sequence <= after:
-            continue
-        if out and len(out) + len(chunk) > max_bytes:
-            break
-        out += chunk
-        last = sequence
-    return bytes(out), last
 
 @app.post("/audio", response_class=Response)
-async def upload_audio(request: Request, key: Optional[str] = None):
-    """Receives signed 16-bit little-endian PCM, 8 kHz, mono audio chunks."""
+async def upload_audio(request: Request, key: Optional[str] = None, talk_after: int = 0):
+    """Receives ESP32 microphone PCM and returns queued phone talkback PCM."""
     global latest_audio, latest_audio_sequence, audio_uploads, audio_rejected
     check_secret(key)
     data = await request.body()
@@ -105,7 +106,24 @@ async def upload_audio(request: Request, key: Optional[str] = None):
         latest_audio_sequence += 1
         audio_condition.notify_all()
     audio_uploads += 1
-    return Response(status_code=200, content=b"")
+
+    async with talk_condition:
+        # A rebooted ESP can report a sequence that is newer than the server.
+        # Reset it to the server's current position, then deliver new speech.
+        if talk_after < 0 or talk_after > talk_sequence:
+            talk_after = talk_sequence
+        talk_data, talk_last = collect_talk(talk_after)
+
+    return Response(
+        status_code=200,
+        content=talk_data,
+        media_type="application/octet-stream",
+        headers={
+            **no_cache(),
+            "X-Talk-Sequence": str(talk_last),
+            "X-Talk-Latest": str(talk_sequence),
+        },
+    )
 
 
 @app.get("/audio")
@@ -134,32 +152,23 @@ async def get_audio(after: int = 0, key: Optional[str] = None):
     )
 
 
-@app.post("/audio", response_class=Response)
-async def upload_audio(request: Request, key: Optional[str] = None, talk_after: int = 0):
-    """Принимает PCM с микрофона ESP32. В ответе отдаёт речь с телефона для динамика."""
-    global latest_audio, latest_audio_sequence, audio_uploads, audio_rejected
+@app.post("/talk", response_class=Response)
+async def upload_talk(request: Request, key: Optional[str] = None):
+    """Phone microphone -> bounded PCM queue for the ESP32 speaker."""
+    global talk_sequence, talk_uploads, talk_dropped
     check_secret(key)
     data = await request.body()
     if not data or len(data) > MAX_AUDIO_CHUNK_SIZE or len(data) % 2:
-        audio_rejected += 1
-        raise HTTPException(status_code=400, detail="Invalid PCM chunk")
-    async with audio_condition:
-        latest_audio = data
-        latest_audio_sequence += 1
-        audio_condition.notify_all()
-    audio_uploads += 1
-
-    talk_data, talk_last = collect_talk(talk_after)
-    return Response(
-        status_code=200,
-        content=talk_data,
-        media_type="application/octet-stream",
-        headers={
-            **no_cache(),
-            "X-Talk-Sequence": str(talk_last),
-            "X-Talk-Latest": str(talk_sequence),
-        },
-    )
+        raise HTTPException(status_code=400, detail="Invalid talkback PCM chunk")
+    async with talk_condition:
+        talk_sequence += 1
+        if len(talk_queue) >= TALK_QUEUE_MAX:
+            talk_queue.popleft()
+            talk_dropped += 1
+        talk_queue.append((talk_sequence, data))
+        talk_condition.notify_all()
+    talk_uploads += 1
+    return Response(status_code=200, content=b"")
 
 
 @app.get("/talk")
