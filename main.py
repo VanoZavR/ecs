@@ -5,7 +5,13 @@ import time
 from collections import deque
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import (
+    FastAPI,
+    HTTPException,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
 
 app = FastAPI(title="ESP32 Video + Audio Baby Monitor")
@@ -311,3 +317,36 @@ document.getElementById("talkButton").onclick = async () => {{
 @app.on_event("startup")
 async def startup():
     print("ESP32 BABY MONITOR: video, audio and phone talkback relay")
+
+@app.websocket("/ws/test")
+async def websocket_test(websocket: WebSocket):
+
+    key = websocket.query_params.get("key")
+
+    if not STREAM_SECRET or key != STREAM_SECRET:
+        await websocket.close(code=1008)
+        return
+
+    await websocket.accept()
+
+    print("WEBSOCKET: TEST CLIENT CONNECTED")
+
+    try:
+
+        await websocket.send_json({
+            "status": "connected",
+            "service": "Baby Monitor WebSocket"
+        })
+
+        while True:
+
+            message = await websocket.receive_text()
+
+            await websocket.send_json({
+                "status": "ok",
+                "received": message
+            })
+
+    except WebSocketDisconnect:
+
+        print("WEBSOCKET: TEST CLIENT DISCONNECTED")
