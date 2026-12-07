@@ -1,543 +1,752 @@
+
 import asyncio
-import json
+import hmac
 import os
 import time
+
 from collections import deque
+from contextlib import suppress
 from typing import Optional
+from urllib.parse import urlencode
 
 from fastapi import (
     FastAPI,
     HTTPException,
-    Request,
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.responses import HTMLResponse, Response, StreamingResponse
 
-app = FastAPI(title="ESP32 Video + Audio Baby Monitor")
-
-STREAM_SECRET = os.getenv("STREAM_SECRET", "change_me")
-MAX_FRAME_SIZE = 2 * 1024 * 1024
-MAX_AUDIO_CHUNK_SIZE = 8192
-AUDIO_SAMPLE_RATE = 8000
-TALK_QUEUE_MAX = 10  # at most two seconds of talkback audio
-
-latest_frame: Optional[bytes] = None
-latest_frame_sequence = 0
-latest_frame_time = 0.0
-frame_condition = asyncio.Condition()
-
-latest_audio: Optional[bytes] = None
-latest_audio_sequence = 0
-audio_condition = asyncio.Condition()
-
-# Phone -> ESP32 talkback. This is a bounded FIFO so speech stays in order,
-# but an old network backlog is dropped instead of being heard late.
-talk_queue: deque[tuple[int, bytes]] = deque()
-talk_sequence = 0
-talk_condition = asyncio.Condition()
-
-video_uploads = 0
-audio_uploads = 0
-audio_rejected = 0
-talk_uploads = 0
-talk_dropped = 0
+from fastapi.responses import (
+    HTMLResponse,
+    Response,
+    StreamingResponse,
+)
 
 
-def check_secret(key: Optional[str]) -> None:
-    if key != STREAM_SECRET:
-        raise HTTPException(status_code=403, detail="Forbidden")
+# ==================================================
+# CONFIGURATION
+# ==================================================
+
+app = FastAPI(
+    title="ESP32 Baby Monitor v0.0.8b"
+)
+
+SECRET = os.environ.get("STREAM_SECRET", "")
+
+if not SECRET:
+    raise RuntimeError("STREAM_SECRET is not configured")
+
+PCM_SIZE = 3200
+JPEG_MAX = 32768
+
+AUDIO_TTL = 0.8
+FRAME_TTL = 2.0
+
+IDLE_TIMEOUT = 8.0
+
+TYPE_VIDEO = 1
+TYPE_AUDIO = 2
 
 
-def is_valid_jpeg(data: bytes) -> bool:
-    return len(data) >= 4 and data[:2] == b"\xff\xd8" and data[-2:] == b"\xff\xd9"
+# ==================================================
+# GLOBAL STATE
+# ==================================================
+
+changed = asyncio.Condition()
+
+active = 0
+session_counter = 0
+
+last_packet = None
+
+frame = None
+frame_time = None
+frame_seq = 0
+
+audio_seq = 0
+
+# Limited buffer for HTTP audio clients.
+# Never store an unlimited audio backlog.
+
+audio = deque(maxlen=5)
 
 
-def no_cache() -> dict[str, str]:
-    return {"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0"}
+stats = {
+    "video_uploads": 0,
+    "audio_uploads": 0,
+    "audio_bytes": 0,
+
+    "audio_rejected": 0,
+    "video_rejected": 0,
+    "invalid": 0,
+
+    "audio_gaps": 0,
+    "video_gaps": 0,
+
+    "auth_rejected": 0,
+    "takeovers": 0,
+    "disconnects": 0,
+}
 
 
-def collect_talk(after: int, max_bytes: int = 6400) -> tuple[bytes, int]:
-    output = bytearray()
-    last_sequence = after
-    for sequence, chunk in talk_queue:
-        if sequence <= after:
-            continue
-        if output and len(output) + len(chunk) > max_bytes:
-            break
-        output.extend(chunk)
-        last_sequence = sequence
-    return bytes(output), last_sequence
+# ==================================================
+# AUTHORIZATION
+# ==================================================
 
+def valid_key(key):
 
-@app.get("/health")
-async def health():
-    return {"status": "ok", "service": "ESP32 Video + Audio Baby Monitor"}
-
-
-@app.post("/upload", response_class=Response)
-async def upload_video(request: Request, key: Optional[str] = None):
-    """Current HTTP camera endpoint. It stays unchanged for the proven video path."""
-    global latest_frame, latest_frame_sequence, latest_frame_time, video_uploads
-    check_secret(key)
-    data = await request.body()
-    if not data:
-        raise HTTPException(status_code=400, detail="Empty frame")
-    if len(data) > MAX_FRAME_SIZE:
-        raise HTTPException(status_code=413, detail="Frame too large")
-    if not is_valid_jpeg(data):
-        raise HTTPException(status_code=400, detail="Invalid JPEG")
-    async with frame_condition:
-        latest_frame = data
-        latest_frame_time = time.time()
-        latest_frame_sequence += 1
-        frame_condition.notify_all()
-    video_uploads += 1
-    return Response(status_code=200, content=b"")
-
-
-@app.post("/audio", response_class=Response)
-async def upload_audio(request: Request, key: Optional[str] = None, talk_after: int = 0):
-    """Receives ESP32 microphone PCM and returns queued phone talkback PCM."""
-    global latest_audio, latest_audio_sequence, audio_uploads, audio_rejected
-    check_secret(key)
-    data = await request.body()
-    if not data or len(data) > MAX_AUDIO_CHUNK_SIZE or len(data) % 2:
-        audio_rejected += 1
-        raise HTTPException(status_code=400, detail="Invalid PCM chunk")
-    async with audio_condition:
-        # Keep only the newest chunk. If a phone/network lags, old audio is
-        # discarded rather than played late.
-        latest_audio = data
-        latest_audio_sequence += 1
-        audio_condition.notify_all()
-    audio_uploads += 1
-
-    async with talk_condition:
-        # A rebooted ESP can report a sequence that is newer than the server.
-        # Reset it to the server's current position, then deliver new speech.
-        if talk_after < 0 or talk_after > talk_sequence:
-            talk_after = talk_sequence
-        talk_data, talk_last = collect_talk(talk_after)
-
-    return Response(
-        status_code=200,
-        content=talk_data,
-        media_type="application/octet-stream",
-        headers={
-            **no_cache(),
-            "X-Talk-Sequence": str(talk_last),
-            "X-Talk-Latest": str(talk_sequence),
-        },
+    return bool(key) and hmac.compare_digest(
+        key.encode(),
+        SECRET.encode()
     )
 
 
-@app.get("/audio")
-async def get_audio(after: int = 0, key: Optional[str] = None):
-    """Long-poll the newest PCM chunk for the browser's Web Audio player."""
-    check_secret(key)
-    async with audio_condition:
-        try:
-            await asyncio.wait_for(
-                audio_condition.wait_for(lambda: latest_audio is not None and latest_audio_sequence != after),
-                timeout=12,
-            )
-        except asyncio.TimeoutError:
-            return Response(status_code=204, headers=no_cache())
-        data = latest_audio
-        sequence = latest_audio_sequence
-    return Response(
-        content=data,
-        media_type="application/octet-stream",
-        headers={
-            **no_cache(),
-            "X-Audio-Sequence": str(sequence),
-            "X-Audio-Sample-Rate": str(AUDIO_SAMPLE_RATE),
-            "X-Audio-Format": "s16le-mono",
-        },
-    )
+def auth(key):
 
-
-@app.post("/talk", response_class=Response)
-async def upload_talk(request: Request, key: Optional[str] = None):
-    """Phone microphone -> bounded PCM queue for the ESP32 speaker."""
-    global talk_sequence, talk_uploads, talk_dropped
-    check_secret(key)
-    data = await request.body()
-    if not data or len(data) > MAX_AUDIO_CHUNK_SIZE or len(data) % 2:
-        raise HTTPException(status_code=400, detail="Invalid talkback PCM chunk")
-    async with talk_condition:
-        talk_sequence += 1
-        if len(talk_queue) >= TALK_QUEUE_MAX:
-            talk_queue.popleft()
-            talk_dropped += 1
-        talk_queue.append((talk_sequence, data))
-        talk_condition.notify_all()
-    talk_uploads += 1
-    return Response(status_code=200, content=b"")
-
-
-@app.get("/talk")
-async def get_talk(after: int = 0, key: Optional[str] = None):
-    """ESP32 polls the next queued PCM fragment in chronological order."""
-    check_secret(key)
-    async with talk_condition:
-        try:
-            await asyncio.wait_for(
-                talk_condition.wait_for(lambda: any(sequence > after for sequence, _ in talk_queue)),
-                timeout=12,
-            )
-        except asyncio.TimeoutError:
-            return Response(status_code=204, headers=no_cache())
-        sequence, data = next(item for item in talk_queue if item[0] > after)
-    return Response(
-        content=data,
-        media_type="application/octet-stream",
-        headers={**no_cache(), "X-Talk-Sequence": str(sequence), "X-Audio-Format": "s16le-mono"},
-    )
-
-
-@app.get("/status")
-async def status(key: Optional[str] = None):
-    check_secret(key)
-    return {
-        "server": "online",
-        "has_frame": latest_frame is not None,
-        "frame_size_bytes": len(latest_frame) if latest_frame else 0,
-        "last_frame_seconds_ago": time.time() - latest_frame_time if latest_frame_time else None,
-        "video_uploads": video_uploads,
-        "audio_uploads": audio_uploads,
-        "audio_rejected": audio_rejected,
-        "audio_sample_rate_hz": AUDIO_SAMPLE_RATE,
-        "talk_uploads": talk_uploads,
-        "talk_queue": len(talk_queue),
-        "talk_dropped": talk_dropped,
-    }
-
-
-@app.get("/snapshot")
-async def snapshot(key: Optional[str] = None):
-    check_secret(key)
-    if latest_frame is None:
-        raise HTTPException(status_code=404, detail="No frame available")
-    return Response(content=latest_frame, media_type="image/jpeg", headers=no_cache())
-
-
-async def generate_stream():
-    last_sequence = 0
-    while True:
-        async with frame_condition:
-            await frame_condition.wait_for(lambda: latest_frame is not None and latest_frame_sequence != last_sequence)
-            frame = latest_frame
-            last_sequence = latest_frame_sequence
-        yield b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(frame)).encode() + b"\r\n\r\n"
-        yield frame
-        yield b"\r\n"
-
-
-@app.get("/stream")
-async def stream(key: Optional[str] = None):
-    check_secret(key)
-    return StreamingResponse(
-        generate_stream(),
-        media_type="multipart/x-mixed-replace; boundary=frame",
-        headers={**no_cache(), "X-Accel-Buffering": "no"},
-    )
-
-
-@app.get("/", response_class=HTMLResponse)
-async def index(key: Optional[str] = None):
-    check_secret(key)
-    key_json = json.dumps(key)
-    return f"""<!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ESP32 Video Baby Monitor</title>
-<style>html,body{{margin:0;background:#111;color:#fff;font-family:Arial,sans-serif}}body{{text-align:center;padding:15px}}h1{{font-size:22px}}.camera{{display:block;width:100%;max-width:640px;margin:auto;border-radius:8px}}button{{margin:12px 5px;padding:12px 18px;font-size:16px;border:0;border-radius:8px;background:#00a85a;color:#fff}}input{{width:180px}}#audioState{{color:#aaa;font-size:14px}}</style>
-</head><body><h1>ESP32 Video Baby Monitor</h1>
-<img class="camera" src="/stream?key={key}" alt="Camera stream">
-<button id="audioButton">Включить звук</button><button id="talkButton">Говорить няне</button><br>
-<label>Громкость: <input id="volume" type="range" min="0" max="100" value="80"></label><div id="audioState">Звук выключен</div>
-<script>
-const key = {key_json}; let context, playGain, nextPlay = 0, sequence = 0, running = false;
-function playPcm(buffer) {{
-  const input = new Int16Array(buffer); const audio = context.createBuffer(1, input.length, 8000);
-  const channel = audio.getChannelData(0); for (let i = 0; i < input.length; i++) channel[i] = input[i] / 32768;
-  const source = context.createBufferSource(); source.buffer = audio; source.connect(playGain);
-  const now = context.currentTime; if (nextPlay < now + 0.45) nextPlay = now + 0.45;
-  source.start(nextPlay); nextPlay += audio.duration;
-}}
-async function receiveAudio() {{
-  while (running) {{
-    try {{
-      const response = await fetch(`/audio?key=${{encodeURIComponent(key)}}&after=${{sequence}}`, {{cache:"no-store"}});
-      if (response.status === 204) continue;
-      if (!response.ok) throw new Error(`HTTP ${{response.status}}`);
-      sequence = Number(response.headers.get("X-Audio-Sequence")); playPcm(await response.arrayBuffer());
-      document.getElementById("audioState").textContent = "Звук подключён";
-    }} catch (error) {{ document.getElementById("audioState").textContent = "Ошибка звука: " + error; await new Promise(r => setTimeout(r, 1000)); }}
-  }}
-}}
-document.getElementById("audioButton").onclick = async () => {{
-  const button = document.getElementById("audioButton");
-  if (running) {{ running = false; await context.close(); button.textContent = "Включить звук"; document.getElementById("audioState").textContent = "Звук выключен"; return; }}
-  context = new (window.AudioContext || window.webkitAudioContext)({{sampleRate:8000}}); playGain = context.createGain(); playGain.connect(context.destination); playGain.gain.value = document.getElementById("volume").value / 100;
-  await context.resume(); nextPlay = 0; running = true; button.textContent = "Выключить звук"; receiveAudio();
-}};
-document.getElementById("volume").oninput = event => {{ if (playGain) playGain.gain.value = event.target.value / 100; }};
-let talking = false, talkContext, talkSource, talkProcessor, talkMute, talkStream, talkSamples = [], talkBusy = false;
-function downsampleTo8k(input, sourceRate) {{
-  const ratio = sourceRate / 8000, out = new Int16Array(Math.floor(input.length / ratio));
-  for (let i = 0; i < out.length; i++) {{
-    const start = Math.floor(i * ratio), end = Math.min(input.length, Math.floor((i + 1) * ratio));
-    let sum = 0; for (let j = start; j < end; j++) sum += input[j];
-    out[i] = Math.max(-32768, Math.min(32767, Math.round((sum / Math.max(1, end - start)) * 32767)));
-  }} return out;
-}}
-async function sendTalk(samples) {{
-  if (talkBusy) return; talkBusy = true;
-  try {{ await fetch(`/talk?key=${{encodeURIComponent(key)}}`, {{method:"POST", headers:{{"Content-Type":"application/octet-stream"}}, body:samples.buffer}}); }}
-  finally {{ talkBusy = false; }}
-}}
-document.getElementById("talkButton").onclick = async () => {{
-  const button = document.getElementById("talkButton");
-  if (talking) {{ talking = false; talkProcessor.disconnect(); talkSource.disconnect(); talkMute.disconnect(); talkStream.getTracks().forEach(t => t.stop()); await talkContext.close(); button.textContent = "Говорить няне"; return; }}
-  talkStream = await navigator.mediaDevices.getUserMedia({{audio:{{echoCancellation:true,noiseSuppression:true,autoGainControl:true}}}});
-  talkContext = new (window.AudioContext || window.webkitAudioContext)(); await talkContext.resume();
-  talkSource = talkContext.createMediaStreamSource(talkStream); talkProcessor = talkContext.createScriptProcessor(4096, 1, 1);
-  talkProcessor.onaudioprocess = event => {{
-    const pcm = downsampleTo8k(event.inputBuffer.getChannelData(0), talkContext.sampleRate);
-    for (const sample of pcm) talkSamples.push(sample);
-    while (talkSamples.length >= 1600) sendTalk(new Int16Array(talkSamples.splice(0, 1600)));
-  }};
-  talkMute = talkContext.createGain(); talkMute.gain.value = 0; talkSource.connect(talkProcessor); talkProcessor.connect(talkMute); talkMute.connect(talkContext.destination); talking = true; button.textContent = "Остановить разговор";
-}};
-</script></body></html>"""
-
-
-@app.on_event("startup")
-async def startup():
-    print("ESP32 BABY MONITOR: video, audio and phone talkback relay")
-
-@app.websocket("/ws/test")
-async def websocket_test(websocket: WebSocket):
-
-    key = websocket.query_params.get("key")
-
-    if not STREAM_SECRET or key != STREAM_SECRET:
-        await websocket.close(code=1008)
-        return
-
-    await websocket.accept()
-
-    print("WEBSOCKET: TEST CLIENT CONNECTED")
-
-    try:
-
-        await websocket.send_json({
-            "status": "connected",
-            "service": "Baby Monitor WebSocket"
-        })
-
-        while True:
-
-            message = await websocket.receive_text()
-
-            await websocket.send_json({
-                "status": "ok",
-                "received": message
-            })
-
-    except WebSocketDisconnect:
-
-        print("WEBSOCKET: TEST CLIENT DISCONNECTED")
-
-
-@app.websocket("/ws/binary-test")
-async def websocket_binary_test(websocket: WebSocket):
-
-    key = websocket.query_params.get("key")
-
-    if not STREAM_SECRET or key != STREAM_SECRET:
-
-        await websocket.close(code=1008)
-
-        return
-
-    await websocket.accept()
-
-    print("WS BINARY: CLIENT CONNECTED")
-
-    packets = 0
-    total_bytes = 0
-
-    try:
-
-        await websocket.send_json({
-            "status": "connected",
-            "mode": "binary-test",
-            "packet_size": 3200
-        })
-
-        while True:
-
-            message = await websocket.receive()
-
-            if message["type"] == "websocket.disconnect":
-                break
-
-            data = message.get("bytes")
-
-            if data is None:
-
-                await websocket.close(code=1003)
-
-                break
-
-            if len(data) != 3200:
-
-                await websocket.close(code=1008)
-
-                break
-
-            packets += 1
-
-            total_bytes += len(data)
-
-            await websocket.send_bytes(data)
-
-            if packets % 25 == 0:
-
-                print(
-                    f"WS BINARY: "
-                    f"packets={packets} "
-                    f"bytes={total_bytes}"
-                )
-
-    except WebSocketDisconnect:
-
-        pass
-
-    finally:
-
-        print(
-            f"WS BINARY: DISCONNECTED "
-            f"packets={packets} "
-            f"bytes={total_bytes}"
+    if not valid_key(key):
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden"
         )
 
 
 # ==================================================
-# ESP32 WEBSOCKET AUDIO CHANNEL
+# HELPERS
 # ==================================================
 
-ws_device_connected = False
-ws_audio_packets = 0
-ws_audio_bytes = 0
-ws_audio_rejected = 0
+def headers():
+
+    return {
+        "Cache-Control":
+            "no-store, no-cache, must-revalidate",
+        "Pragma": "no-cache",
+        "Expires": "0",
+    }
 
 
-@app.websocket("/ws/device")
-async def websocket_device(websocket: WebSocket):
+def age(timestamp):
 
-    global ws_device_connected
-    global ws_audio_packets
-    global ws_audio_bytes
-    global ws_audio_rejected
+    if timestamp is None:
+        return None
 
-    global latest_audio
-    global latest_audio_sequence
-    global audio_uploads
+    return round(
+        time.monotonic() - timestamp,
+        3
+    )
 
-    key = websocket.query_params.get("key")
 
-    if not STREAM_SECRET or key != STREAM_SECRET:
-        await websocket.close(code=1008)
+def fresh_frame():
+
+    return (
+        active != 0
+        and frame is not None
+        and frame_time is not None
+        and age(frame_time) <= FRAME_TTL
+    )
+
+
+async def close_ws(ws, code=1000):
+
+    with suppress(
+        RuntimeError,
+        OSError,
+        WebSocketDisconnect
+    ):
+
+        await ws.close(code=code)
+
+
+# ==================================================
+# UNIFIED MEDIA WEBSOCKET
+# ==================================================
+
+@app.websocket("/ws/media")
+async def media(ws: WebSocket):
+
+    global active
+    global session_counter
+    global last_packet
+
+    global frame
+    global frame_time
+    global frame_seq
+    global audio_seq
+
+    # ESP32 sends the secret in a header.
+    # Query parameter is supported for Postman testing.
+
+    key = (
+        ws.headers.get("x-device-key")
+        or ws.query_params.get("key")
+    )
+
+    if not valid_key(key):
+
+        stats["auth_rejected"] += 1
+
+        print(
+            "WS AUTH REJECTED",
+            flush=True
+        )
+
+        await ws.close(code=1008)
         return
 
-    if ws_device_connected:
-        await websocket.close(code=1008)
-        return
+    await ws.accept()
 
-    ws_device_connected = True
+    # A new authorized connection takes ownership.
+    # A stale connection cannot block reconnecting.
+
+    async with changed:
+
+        session_counter += 1
+        sid = session_counter
+
+        if active:
+
+            stats["takeovers"] += 1
+
+            print(
+                f"WS TAKEOVER {active} -> {sid}",
+                flush=True
+            )
+
+        active = sid
+
+        frame = None
+        frame_time = None
+        last_packet = None
+
+        audio.clear()
+
+        changed.notify_all()
+
+    print(
+        f"WS CONNECT sid={sid}",
+        flush=True
+    )
+
+    last_seq = {}
+
+    session_audio = 0
+    session_video = 0
+
+    last_report = time.monotonic()
+
+    reason = "disconnect"
 
     try:
 
-        await websocket.accept()
-
-        print("WS DEVICE: CONNECTED")
-
-        await websocket.send_json({
-            "status": "connected",
-            "mode": "device",
-            "sample_rate": 8000,
-            "format": "s16le-mono",
-            "packet_size": 3200
-        })
+        await asyncio.wait_for(
+            ws.send_text("READY"),
+            timeout=2
+        )
 
         while True:
 
-            message = await websocket.receive()
+            try:
 
-            if message["type"] == "websocket.disconnect":
-                break
-
-            data = message.get("bytes")
-
-            if data is None:
-                continue
-
-            if len(data) != 3200:
-
-                ws_audio_rejected += 1
-                continue
-
-            async with audio_condition:
-
-                latest_audio = data
-
-                latest_audio_sequence += 1
-
-                audio_condition.notify_all()
-
-            audio_uploads += 1
-
-            ws_audio_packets += 1
-
-            ws_audio_bytes += len(data)
-
-            if ws_audio_packets % 25 == 0:
-
-                print(
-                    f"WS AUDIO: "
-                    f"packets={ws_audio_packets} "
-                    f"bytes={ws_audio_bytes} "
-                    f"rejected={ws_audio_rejected}"
+                msg = await asyncio.wait_for(
+                    ws.receive(),
+                    timeout=IDLE_TIMEOUT
                 )
 
-    except WebSocketDisconnect:
+            except asyncio.TimeoutError:
 
-        pass
+                reason = "idle/superseded"
+
+                await close_ws(ws, 1001)
+                break
+
+            if msg["type"] == "websocket.disconnect":
+                break
+
+            # Do not accept media from an old session.
+
+            if active != sid:
+
+                reason = "superseded"
+
+                await close_ws(ws)
+                break
+
+            data = msg.get("bytes")
+
+            if data is None or len(data) < 5:
+
+                stats["invalid"] += 1
+                continue
+
+            kind = data[0]
+
+            seq = int.from_bytes(
+                data[1:5],
+                "little"
+            )
+
+            body = data[5:]
+
+            # Validate JPEG.
+
+            if kind == TYPE_VIDEO:
+
+                if not (
+                    4 <= len(body) <= JPEG_MAX
+                    and body[:2] == b"\xff\xd8"
+                    and body[-2:] == b"\xff\xd9"
+                ):
+
+                    stats["video_rejected"] += 1
+                    continue
+
+            # Validate PCM.
+
+            elif kind == TYPE_AUDIO:
+
+                if len(body) != PCM_SIZE:
+
+                    stats["audio_rejected"] += 1
+                    continue
+
+            else:
+
+                stats["invalid"] += 1
+                continue
+
+            async with changed:
+
+                # Recheck ownership after acquiring lock.
+
+                if active != sid:
+                    continue
+
+                # Check packet sequence.
+
+                prev = last_seq.get(kind)
+
+                if prev is not None:
+
+                    step = (seq - prev) & 0xffffffff
+
+                    if step == 0 or step >= 0x80000000:
+
+                        stats["invalid"] += 1
+                        continue
+
+                    gap_name = (
+                        "video_gaps"
+                        if kind == TYPE_VIDEO
+                        else "audio_gaps"
+                    )
+
+                    stats[gap_name] += step - 1
+
+                last_seq[kind] = seq
+
+                now = time.monotonic()
+
+                last_packet = now
+
+                # Store latest JPEG.
+
+                if kind == TYPE_VIDEO:
+
+                    frame = body
+                    frame_time = now
+
+                    frame_seq += 1
+
+                    stats["video_uploads"] += 1
+                    session_video += 1
+
+                # Store fresh PCM.
+
+                else:
+
+                    audio_seq += 1
+
+                    audio.append(
+                        (audio_seq, now, body)
+                    )
+
+                    stats["audio_uploads"] += 1
+                    stats["audio_bytes"] += len(body)
+
+                    session_audio += 1
+
+                changed.notify_all()
+
+            # Application-level acknowledgement.
+            # Not required before the next packet.
+
+            if now - last_report >= 5:
+
+                last_report = now
+
+                print(
+                    f"WS DATA sid={sid} "
+                    f"audio={session_audio} "
+                    f"video={session_video}",
+                    flush=True
+                )
+
+                await asyncio.wait_for(
+                    ws.send_text(
+                        f"ACK {session_audio} {session_video}"
+                    ),
+                    timeout=2
+                )
+
+    except (
+        WebSocketDisconnect,
+        OSError,
+        RuntimeError,
+        asyncio.TimeoutError
+    ) as exc:
+
+        reason = type(exc).__name__
+
+        await close_ws(ws, 1011)
 
     finally:
 
-        ws_device_connected = False
+        async with changed:
 
-        async with audio_condition:
-            latest_audio = None
+            # Old sessions cannot clear new session data.
 
-        print("WS DEVICE: DISCONNECTED")
+            if active == sid:
+
+                active = 0
+
+                frame = None
+                frame_time = None
+                last_packet = None
+
+                audio.clear()
+
+                changed.notify_all()
+
+            stats["disconnects"] += 1
+
+        print(
+            f"WS END sid={sid} reason={reason}",
+            flush=True
+        )
 
 
-@app.get("/ws/status")
-async def websocket_status(key: Optional[str] = None):
+# ==================================================
+# HEALTH CHECK
+# ==================================================
 
-    check_secret(key)
+@app.get("/health")
+async def health():
 
     return {
-        "device_connected": ws_device_connected,
-        "audio_packets": ws_audio_packets,
-        "audio_bytes": ws_audio_bytes,
-        "audio_rejected": ws_audio_rejected,
-        "sample_rate": 8000,
-        "packet_size": 3200
+        "status": "ok",
+        "service": "ESP32 Video + Audio Baby Monitor"
     }
+
+
+# ==================================================
+# STATUS
+# ==================================================
+
+def status_data():
+
+    return {
+
+        "server": "online",
+
+        "device_connected": bool(active),
+
+        "session": active,
+
+        "last_packet_seconds_ago":
+            age(last_packet),
+
+        "has_frame": fresh_frame(),
+
+        "frame_size_bytes":
+            len(frame) if fresh_frame() else 0,
+
+        "last_frame_seconds_ago":
+            age(frame_time),
+
+        "last_audio_seconds_ago":
+            age(audio[-1][1]) if audio else None,
+
+        **stats,
+
+        "audio_packets":
+            stats["audio_uploads"],
+
+        "audio_sample_rate_hz": 8000,
+
+        "sample_rate": 8000,
+
+        "packet_size": PCM_SIZE,
+
+        "talk_uploads": 0,
+        "talk_queue": 0,
+        "talk_dropped": 0,
+
+        "talk_enabled": False,
+    }
+
+
+@app.get("/status")
+@app.get("/ws/status")
+async def status(
+    key: Optional[str] = None
+):
+
+    auth(key)
+
+    return status_data()
+
+
+# ==================================================
+# HTTP AUDIO COMPATIBILITY
+# ==================================================
+
+@app.get("/audio")
+async def get_audio(
+    after: int = 0,
+    key: Optional[str] = None
+):
+
+    auth(key)
+
+    async with changed:
+
+        # When playback starts, wait for NEW audio.
+        # Never replay a previously stored packet.
+
+        cursor = (
+            audio_seq
+            if after <= 0 or after > audio_seq
+            else after
+        )
+
+        def pick():
+
+            if not active:
+                return None
+
+            now = time.monotonic()
+
+            return next(
+                (
+                    p for p in audio
+                    if p[0] > cursor
+                    and now - p[1] <= AUDIO_TTL
+                ),
+                None
+            )
+
+        try:
+
+            await asyncio.wait_for(
+
+                changed.wait_for(
+                    lambda: pick() is not None
+                ),
+
+                timeout=12
+            )
+
+        except asyncio.TimeoutError:
+
+            return Response(
+                status_code=204,
+                headers=headers()
+            )
+
+        packet = pick()
+
+        if packet is None:
+
+            return Response(
+                status_code=204,
+                headers=headers()
+            )
+
+        seq, _, body = packet
+
+    return Response(
+
+        content=body,
+
+        media_type="application/octet-stream",
+
+        headers={
+            **headers(),
+            "X-Audio-Sequence": str(seq),
+            "X-Audio-Sample-Rate": "8000",
+            "X-Audio-Format": "s16le-mono",
+        }
+
+    )
+
+
+# ==================================================
+# SNAPSHOT
+# ==================================================
+
+@app.get("/snapshot")
+async def snapshot(
+    key: Optional[str] = None
+):
+
+    auth(key)
+
+    if not fresh_frame():
+
+        raise HTTPException(
+            status_code=404,
+            detail="No fresh frame"
+        )
+
+    return Response(
+        content=frame,
+        media_type="image/jpeg",
+        headers=headers()
+    )
+
+
+# ==================================================
+# MJPEG GENERATOR
+# ==================================================
+
+async def frames():
+
+    seen = -1
+
+    while True:
+
+        async with changed:
+
+            await changed.wait_for(
+
+                lambda:
+                    fresh_frame()
+                    and frame_seq != seen
+
+            )
+
+            data = frame
+
+            seen = frame_seq
+
+        yield (
+
+            b"--frame\r\n"
+
+            b"Content-Type: image/jpeg\r\n"
+
+            b"Content-Length: "
+
+            + str(len(data)).encode()
+
+            + b"\r\n\r\n"
+
+            + data
+
+            + b"\r\n"
+
+        )
+
+
+@app.get("/stream")
+async def stream(
+    key: Optional[str] = None
+):
+
+    auth(key)
+
+    return StreamingResponse(
+
+        frames(),
+
+        media_type=(
+            "multipart/x-mixed-replace; boundary=frame"
+        ),
+
+        headers={
+            **headers(),
+            "X-Accel-Buffering": "no",
+        }
+
+    )
+
+
+# ==================================================
+# DISABLE LEGACY UPLOADS
+# ==================================================
+
+@app.post("/upload")
+@app.post("/audio")
+async def legacy_upload(
+    key: Optional[str] = None
+):
+
+    auth(key)
+
+    raise HTTPException(
+        status_code=409,
+        detail="Use /ws/media"
+    )
+
+
+# ==================================================
+# TALKBACK TEMPORARILY DISABLED
+# ==================================================
+
+@app.post("/talk")
+@app.get("/talk")
+async def talk(
+    key: Optional[str] = None
+):
+
+    auth(key)
+
+    raise HTTPException(
+        status_code=503,
+        detail="Talkback disabled during integration"
+    )
+
+
+# ==================================================
+# BASIC BROWSER VIDEO TEST
+# ==================================================
+
+@app.get("/", response_class=HTMLResponse)
+async def index(
+    key: Optional[str] = None
+):
+
+    auth(key)
+
+    url = "/stream?" + urlencode({
+        "key": key
+    })
+
+    return HTMLResponse(
+
+        f'<meta name="viewport" '
+        f'content="width=device-width">'
+
+        f'<body style="background:#111;color:white">'
+
+        f'<h2>Baby Monitor v0.0.8b</h2>'
+
+        f'<img style="width:100%;max-width:640px" '
+        f'src="{url}">'
+
+        f'<p>Video diagnostic view</p>'
+
+        f'</body>',
+
+        headers=headers()
+
+    )
