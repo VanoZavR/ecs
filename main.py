@@ -424,3 +424,120 @@ async def websocket_binary_test(websocket: WebSocket):
             f"packets={packets} "
             f"bytes={total_bytes}"
         )
+
+
+# ==================================================
+# ESP32 WEBSOCKET AUDIO CHANNEL
+# ==================================================
+
+ws_device_connected = False
+ws_audio_packets = 0
+ws_audio_bytes = 0
+ws_audio_rejected = 0
+
+
+@app.websocket("/ws/device")
+async def websocket_device(websocket: WebSocket):
+
+    global ws_device_connected
+    global ws_audio_packets
+    global ws_audio_bytes
+    global ws_audio_rejected
+
+    global latest_audio
+    global latest_audio_sequence
+    global audio_uploads
+
+    key = websocket.query_params.get("key")
+
+    if not STREAM_SECRET or key != STREAM_SECRET:
+        await websocket.close(code=1008)
+        return
+
+    if ws_device_connected:
+        await websocket.close(code=1008)
+        return
+
+    ws_device_connected = True
+
+    try:
+
+        await websocket.accept()
+
+        print("WS DEVICE: CONNECTED")
+
+        await websocket.send_json({
+            "status": "connected",
+            "mode": "device",
+            "sample_rate": 8000,
+            "format": "s16le-mono",
+            "packet_size": 3200
+        })
+
+        while True:
+
+            message = await websocket.receive()
+
+            if message["type"] == "websocket.disconnect":
+                break
+
+            data = message.get("bytes")
+
+            if data is None:
+                continue
+
+            if len(data) != 3200:
+
+                ws_audio_rejected += 1
+                continue
+
+            async with audio_condition:
+
+                latest_audio = data
+
+                latest_audio_sequence += 1
+
+                audio_condition.notify_all()
+
+            audio_uploads += 1
+
+            ws_audio_packets += 1
+
+            ws_audio_bytes += len(data)
+
+            if ws_audio_packets % 25 == 0:
+
+                print(
+                    f"WS AUDIO: "
+                    f"packets={ws_audio_packets} "
+                    f"bytes={ws_audio_bytes} "
+                    f"rejected={ws_audio_rejected}"
+                )
+
+    except WebSocketDisconnect:
+
+        pass
+
+    finally:
+
+        ws_device_connected = False
+
+        async with audio_condition:
+            latest_audio = None
+
+        print("WS DEVICE: DISCONNECTED")
+
+
+@app.get("/ws/status")
+async def websocket_status(key: Optional[str] = None):
+
+    check_secret(key)
+
+    return {
+        "device_connected": ws_device_connected,
+        "audio_packets": ws_audio_packets,
+        "audio_bytes": ws_audio_bytes,
+        "audio_rejected": ws_audio_rejected,
+        "sample_rate": 8000,
+        "packet_size": 3200
+    }
