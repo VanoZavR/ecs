@@ -350,3 +350,77 @@ async def websocket_test(websocket: WebSocket):
     except WebSocketDisconnect:
 
         print("WEBSOCKET: TEST CLIENT DISCONNECTED")
+
+
+@app.websocket("/ws/binary-test")
+async def websocket_binary_test(websocket: WebSocket):
+
+    key = websocket.query_params.get("key")
+
+    if not STREAM_SECRET or key != STREAM_SECRET:
+
+        await websocket.close(code=1008)
+
+        return
+
+    await websocket.accept()
+
+    print("WS BINARY: CLIENT CONNECTED")
+
+    packets = 0
+    total_bytes = 0
+
+    try:
+
+        await websocket.send_json({
+            "status": "connected",
+            "mode": "binary-test",
+            "packet_size": 3200
+        })
+
+        while True:
+
+            message = await websocket.receive()
+
+            if message["type"] == "websocket.disconnect":
+                break
+
+            data = message.get("bytes")
+
+            if data is None:
+
+                await websocket.close(code=1003)
+
+                break
+
+            if len(data) != 3200:
+
+                await websocket.close(code=1008)
+
+                break
+
+            packets += 1
+
+            total_bytes += len(data)
+
+            await websocket.send_bytes(data)
+
+            if packets % 25 == 0:
+
+                print(
+                    f"WS BINARY: "
+                    f"packets={packets} "
+                    f"bytes={total_bytes}"
+                )
+
+    except WebSocketDisconnect:
+
+        pass
+
+    finally:
+
+        print(
+            f"WS BINARY: DISCONNECTED "
+            f"packets={packets} "
+            f"bytes={total_bytes}"
+        )
