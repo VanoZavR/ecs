@@ -5,7 +5,7 @@ import time
 from collections import deque
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
 
 app = FastAPI(title="ESP32 Video + Audio Baby Monitor")
@@ -281,3 +281,150 @@ document.getElementById("talkButton").onclick = async () => {{
 @app.on_event("startup")
 async def startup():
     print("ESP32 BABY MONITOR: video, audio and phone talkback relay")
+# ==================================================
+# SERVER-002: WEBSOCKET VIDEO
+# ==================================================
+
+WS_MAX_FRAME_SIZE = 32 * 1024
+WS_VIDEO_IDLE_TIMEOUT = 30.0
+
+ws_video_session = 0
+
+
+@app.websocket("/ws/video")
+async def websocket_video(websocket: WebSocket):
+
+    global latest_frame
+    global latest_frame_sequence
+    global latest_frame_time
+    global video_uploads
+    global ws_video_session
+
+    # Authorization
+    key = websocket.headers.get("x-device-key")
+
+    if not os.getenv("STREAM_SECRET") or key != STREAM_SECRET:
+        print("WS VIDEO: AUTH REJECTED", flush=True)
+        await websocket.close(code=1008)
+        return
+
+    await websocket.accept()
+
+    async with frame_condition:
+        ws_video_session += 1
+        session = ws_video_session
+
+    print(
+        f"WS VIDEO: CONNECTED session={session}",
+        flush=True
+    )
+
+    received = 0
+    rejected = 0
+    total_bytes = 0
+
+    window_frames = 0
+    window_bytes = 0
+    window_started = time.monotonic()
+
+    try:
+
+        while True:
+
+            message = await asyncio.wait_for(
+                websocket.receive(),
+                timeout=WS_VIDEO_IDLE_TIMEOUT
+            )
+
+            if message["type"] == "websocket.disconnect":
+                break
+
+            data = message.get("bytes")
+
+            superseded = False
+
+            async with frame_condition:
+
+                # Ignore old connections after reconnect
+                if session != ws_video_session:
+
+                    superseded = True
+
+                elif (
+                    data is None
+                    or len(data) > WS_MAX_FRAME_SIZE
+                    or not is_valid_jpeg(data)
+                ):
+
+                    rejected += 1
+
+                else:
+
+                    latest_frame = data
+                    latest_frame_time = time.time()
+                    latest_frame_sequence += 1
+
+                    video_uploads += 1
+
+                    frame_condition.notify_all()
+
+                    received += 1
+                    total_bytes += len(data)
+
+                    window_frames += 1
+                    window_bytes += len(data)
+
+            if superseded:
+
+                await websocket.close(code=1000)
+                break
+
+            # Actual server receive statistics
+            now = time.monotonic()
+            elapsed = now - window_started
+
+            if elapsed >= 5.0:
+
+                fps = window_frames / elapsed
+                speed = window_bytes / elapsed / 1024
+
+                print(
+                    f"WS VIDEO STAT "
+                    f"session={session} "
+                    f"frames={received} "
+                    f"rejected={rejected} "
+                    f"fps={fps:.2f} "
+                    f"speed={speed:.2f} KiB/s",
+                    flush=True
+                )
+
+                window_frames = 0
+                window_bytes = 0
+                window_started = now
+
+    except asyncio.TimeoutError:
+
+        print(
+            f"WS VIDEO: IDLE TIMEOUT session={session}",
+            flush=True
+        )
+
+        try:
+            await websocket.close(code=1001)
+        except (WebSocketDisconnect, RuntimeError, OSError):
+            pass
+
+    except (WebSocketDisconnect, OSError):
+
+        pass
+
+    finally:
+
+        print(
+            f"WS VIDEO: DISCONNECTED "
+            f"session={session} "
+            f"frames={received} "
+            f"bytes={total_bytes} "
+            f"rejected={rejected}",
+            flush=True
+        )
