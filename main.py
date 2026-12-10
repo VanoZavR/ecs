@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import json
 import os
 import time
@@ -10,7 +11,9 @@ from fastapi.responses import HTMLResponse, Response, StreamingResponse
 
 app = FastAPI(title="ESP32 Video + Audio Baby Monitor")
 
-STREAM_SECRET = os.getenv("STREAM_SECRET", "change_me")
+STREAM_SECRET = os.getenv("STREAM_SECRET", "")
+if not STREAM_SECRET:
+    raise RuntimeError("STREAM_SECRET is not configured")
 MAX_FRAME_SIZE = 2 * 1024 * 1024
 MAX_AUDIO_CHUNK_SIZE = 8192
 AUDIO_SAMPLE_RATE = 8000
@@ -39,7 +42,7 @@ talk_dropped = 0
 
 
 def check_secret(key: Optional[str]) -> None:
-    if key != STREAM_SECRET:
+    if not key or not hmac.compare_digest(key.encode("utf-8"), STREAM_SECRET.encode("utf-8")):
         raise HTTPException(status_code=403, detail="Forbidden")
 
 
@@ -170,7 +173,11 @@ async def status(key: Optional[str] = None):
         "frame_size_bytes": len(latest_frame) if latest_frame else 0,
         "last_frame_seconds_ago": time.time() - latest_frame_time if latest_frame_time else None,
         "video_uploads": video_uploads,
-        "audio_uploads": audio_uploads,
+        "audio_uploads": audio_uploads + ws_audio_uploads,
+        "ws_audio_uploads": ws_audio_uploads,
+        "ws_audio_gaps": ws_audio_gaps,
+        "ws_audio_rejected": ws_audio_rejected,
+        "ws_audio_age": round(time.monotonic() - ws_audio_at, 3) if ws_audio_at else None,
         "audio_rejected": audio_rejected,
         "audio_sample_rate_hz": AUDIO_SAMPLE_RATE,
         "talk_uploads": talk_uploads,
@@ -281,150 +288,185 @@ document.getElementById("talkButton").onclick = async () => {{
 @app.on_event("startup")
 async def startup():
     print("ESP32 BABY MONITOR: video, audio and phone talkback relay")
-# ==================================================
-# SERVER-002: WEBSOCKET VIDEO
-# ==================================================
 
+
+# SERVER-003: existing WSS video transport + optional PCM on the same connection.
+# Raw JPEG is unchanged. Audio is PCM1 + uint32 little-endian seq + 3200 PCM bytes.
 WS_MAX_FRAME_SIZE = 32 * 1024
 WS_VIDEO_IDLE_TIMEOUT = 30.0
+WS_PCM_SIZE = 3200
+WS_PCM_HEADER = 8
+WS_PCM_MAGIC = b"PCM1"
+WS_AUDIO_TTL = 0.6
+WS_AUDIO_SEND_TIMEOUT = 2.0
 
 ws_video_session = 0
+ws_active_session = 0
+ws_audio_uploads = 0
+ws_audio_gaps = 0
+ws_audio_rejected = 0
+ws_audio_at = 0.0
+ws_audio_serial = 0
+# A bounded ring; never wait for a listener from the ESP receive handler.
+ws_audio_ring: deque[tuple[int, float, bytes]] = deque(maxlen=4)
+ws_audio_condition = asyncio.Condition()
+
+
+def ws_valid_key(key: Optional[str]) -> bool:
+    return bool(key) and hmac.compare_digest(key.encode("utf-8"), STREAM_SECRET.encode("utf-8"))
+
+
+async def reset_ws_audio(session: int, *, ending: bool = False):
+    global ws_active_session, ws_audio_at
+    async with ws_audio_condition:
+        if ending and ws_active_session != session:
+            return
+        if not ending and session != ws_video_session:
+            return
+        ws_active_session = 0 if ending else session
+        ws_audio_ring.clear()
+        ws_audio_at = 0.0
+        ws_audio_condition.notify_all()
 
 
 @app.websocket("/ws/video")
 async def websocket_video(websocket: WebSocket):
+    global latest_frame, latest_frame_sequence, latest_frame_time, video_uploads
+    global ws_video_session, ws_audio_uploads, ws_audio_gaps, ws_audio_rejected
+    global ws_audio_serial, ws_audio_at
 
-    global latest_frame
-    global latest_frame_sequence
-    global latest_frame_time
-    global video_uploads
-    global ws_video_session
-
-    # Authorization
-    key = websocket.headers.get("x-device-key")
-
-    if not os.getenv("STREAM_SECRET") or key != STREAM_SECRET:
+    if not ws_valid_key(websocket.headers.get("x-device-key")):
         print("WS VIDEO: AUTH REJECTED", flush=True)
         await websocket.close(code=1008)
         return
-
     await websocket.accept()
-
     async with frame_condition:
         ws_video_session += 1
         session = ws_video_session
+    await reset_ws_audio(session)
+    print(f"WS VIDEO: CONNECTED session={session}", flush=True)
 
-    print(
-        f"WS VIDEO: CONNECTED session={session}",
-        flush=True
-    )
-
-    received = 0
-    rejected = 0
-    total_bytes = 0
-
-    window_frames = 0
-    window_bytes = 0
+    received = rejected = total_bytes = 0
+    pcm_received = pcm_rejected = pcm_gaps = 0
+    previous_pcm = None
+    window_frames = window_bytes = window_pcm = 0
     window_started = time.monotonic()
-
     try:
-
         while True:
-
-            message = await asyncio.wait_for(
-                websocket.receive(),
-                timeout=WS_VIDEO_IDLE_TIMEOUT
-            )
-
+            message = await asyncio.wait_for(websocket.receive(), timeout=WS_VIDEO_IDLE_TIMEOUT)
             if message["type"] == "websocket.disconnect":
                 break
-
-            data = message.get("bytes")
-
-            superseded = False
-
-            async with frame_condition:
-
-                # Ignore old connections after reconnect
-                if session != ws_video_session:
-
-                    superseded = True
-
-                elif (
-                    data is None
-                    or len(data) > WS_MAX_FRAME_SIZE
-                    or not is_valid_jpeg(data)
-                ):
-
-                    rejected += 1
-
-                else:
-
-                    latest_frame = data
-                    latest_frame_time = time.time()
-                    latest_frame_sequence += 1
-
-                    video_uploads += 1
-
-                    frame_condition.notify_all()
-
-                    received += 1
-                    total_bytes += len(data)
-
-                    window_frames += 1
-                    window_bytes += len(data)
-
-            if superseded:
-
+            if session != ws_video_session:
                 await websocket.close(code=1000)
                 break
+            data = message.get("bytes")
+            if data is not None and data.startswith(WS_PCM_MAGIC):
+                if len(data) != WS_PCM_HEADER + WS_PCM_SIZE:
+                    pcm_rejected += 1
+                    ws_audio_rejected += 1
+                else:
+                    seq = int.from_bytes(data[4:8], "little")
+                    step = (seq - previous_pcm) & 0xffffffff if previous_pcm is not None else 1
+                    if not 1 <= step < 0x80000000:
+                        pcm_rejected += 1
+                        ws_audio_rejected += 1
+                    else:
+                        previous_pcm = seq
+                        async with ws_audio_condition:
+                            if session == ws_active_session == ws_video_session:
+                                ws_audio_gaps += step - 1
+                                pcm_gaps += step - 1
+                                ws_audio_serial += 1
+                                ws_audio_uploads += 1
+                                ws_audio_at = time.monotonic()
+                                ws_audio_ring.append((ws_audio_serial, ws_audio_at, data))
+                                pcm_received += 1
+                                window_pcm += 1
+                                ws_audio_condition.notify_all()
+            elif data is not None and len(data) <= WS_MAX_FRAME_SIZE and is_valid_jpeg(data):
+                async with frame_condition:
+                    if session == ws_video_session:
+                        latest_frame = data
+                        latest_frame_time = time.time()
+                        latest_frame_sequence += 1
+                        video_uploads += 1
+                        frame_condition.notify_all()
+                        received += 1
+                        total_bytes += len(data)
+                        window_frames += 1
+                        window_bytes += len(data)
+            else:
+                rejected += 1
 
-            # Actual server receive statistics
             now = time.monotonic()
-            elapsed = now - window_started
-
-            if elapsed >= 5.0:
-
-                fps = window_frames / elapsed
-                speed = window_bytes / elapsed / 1024
-
-                print(
-                    f"WS VIDEO STAT "
-                    f"session={session} "
-                    f"frames={received} "
-                    f"rejected={rejected} "
-                    f"fps={fps:.2f} "
-                    f"speed={speed:.2f} KiB/s",
-                    flush=True
-                )
-
-                window_frames = 0
-                window_bytes = 0
+            dt = now - window_started
+            if dt >= 5.0:
+                print(f"WS VIDEO STAT session={session} frames={received} rejected={rejected} "
+                      f"fps={window_frames/dt:.2f} speed={window_bytes/dt/1024:.2f} KiB/s "
+                      f"audio={pcm_received} audio_fps={window_pcm/dt:.2f} "
+                      f"audio_speed={window_pcm*WS_PCM_SIZE/dt/1024:.2f} KiB/s "
+                      f"audio_gaps={pcm_gaps} audio_rejected={pcm_rejected}", flush=True)
+                window_frames = window_bytes = window_pcm = 0
                 window_started = now
-
     except asyncio.TimeoutError:
-
-        print(
-            f"WS VIDEO: IDLE TIMEOUT session={session}",
-            flush=True
-        )
-
+        print(f"WS VIDEO: IDLE TIMEOUT session={session}", flush=True)
         try:
-            await websocket.close(code=1001)
-        except (WebSocketDisconnect, RuntimeError, OSError):
+            await asyncio.wait_for(websocket.close(code=1001), timeout=2)
+        except (WebSocketDisconnect, RuntimeError, OSError, asyncio.TimeoutError):
             pass
-
-    except (WebSocketDisconnect, OSError):
-
+    except (WebSocketDisconnect, RuntimeError, OSError):
         pass
-
     finally:
+        await reset_ws_audio(session, ending=True)
+        print(f"WS VIDEO: DISCONNECTED session={session} frames={received} bytes={total_bytes} "
+              f"rejected={rejected} audio={pcm_received} audio_gaps={pcm_gaps}", flush=True)
 
-        print(
-            f"WS VIDEO: DISCONNECTED "
-            f"session={session} "
-            f"frames={received} "
-            f"bytes={total_bytes} "
-            f"rejected={rejected}",
-            flush=True
-        )
+
+# SERVER-004: one-way, independently bounded subscriber; no microphone on phone.
+@app.websocket("/ws/listen")
+async def websocket_listen(websocket: WebSocket):
+    if not ws_valid_key(websocket.query_params.get("key")):
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+    async with ws_audio_condition:
+        session = ws_active_session
+        cursor = ws_audio_serial  # never replay packets from before the tap
+    try:
+        await asyncio.wait_for(websocket.send_text("waiting"), timeout=WS_AUDIO_SEND_TIMEOUT)
+        while True:
+            packet = None
+            reset = False
+            async with ws_audio_condition:
+                try:
+                    await asyncio.wait_for(ws_audio_condition.wait_for(
+                        lambda: ws_active_session != session or ws_audio_serial > cursor), timeout=2.0)
+                except asyncio.TimeoutError:
+                    pass
+                if ws_active_session != session:
+                    session = ws_active_session
+                    cursor = ws_audio_serial
+                    reset = True
+                else:
+                    now = time.monotonic()
+                    pending = [(n, t, d) for n, t, d in ws_audio_ring
+                               if n > cursor and now - t <= WS_AUDIO_TTL]
+                    if pending:
+                        # At most two fresh chunks of catch-up; skip older ones.
+                        n, _, packet = pending[-2] if len(pending) >= 2 else pending[-1]
+                        cursor = n
+                    else:
+                        cursor = ws_audio_serial
+            if reset:
+                await asyncio.wait_for(websocket.send_text("reset"), timeout=WS_AUDIO_SEND_TIMEOUT)
+            elif packet is not None:
+                await asyncio.wait_for(websocket.send_bytes(packet), timeout=WS_AUDIO_SEND_TIMEOUT)
+            else:
+                await asyncio.wait_for(websocket.send_text("waiting"), timeout=WS_AUDIO_SEND_TIMEOUT)
+    except (WebSocketDisconnect, RuntimeError, OSError, asyncio.TimeoutError):
+        pass
+    finally:
+        try:
+            await asyncio.wait_for(websocket.close(), timeout=WS_AUDIO_SEND_TIMEOUT)
+        except (WebSocketDisconnect, RuntimeError, OSError, asyncio.TimeoutError):
+            pass
