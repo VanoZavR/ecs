@@ -46,6 +46,69 @@ flowchart LR
 - Device status monitoring
 - Stream access authorization
 
+## Local Setup
+
+Clone the repository:
+
+```bash
+git clone https://github.com/VanoZavR/ecs.git
+cd ecs
+```
+
+Create a virtual environment:
+
+```powershell
+python -m venv .venv
+```
+
+Install dependencies:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+Set a local test secret:
+
+```powershell
+$env:STREAM_SECRET = "local-demo-key"
+```
+
+Start the development server:
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000
+```
+
+### Local endpoints
+
+- Health check: http://127.0.0.1:8000/health
+- Swagger UI: http://127.0.0.1:8000/docs
+- OpenAPI: http://127.0.0.1:8000/openapi.json
+
+Use fictional test data and a dedicated local secret.
+Do not connect private monitoring devices to public
+demonstration environments.
+
+## API Overview
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | `/health` | Server health check |
+| GET | `/status` | Device and stream statistics |
+| POST | `/upload` | Upload JPEG frame |
+| GET | `/snapshot` | Retrieve latest JPEG frame |
+| GET | `/stream` | MJPEG video stream |
+| POST | `/audio` | Upload PCM audio |
+| GET | `/audio` | Retrieve PCM audio |
+| POST | `/talk` | Upload talkback audio |
+| GET | `/talk` | Retrieve talkback audio |
+| WebSocket | `/ws/video` | Video and audio upload |
+| WebSocket | `/ws/listen` | Live audio subscription |
+
+Protected endpoints require authorization.
+
+The WebSocket implementation is experimental.
+
 ## QA Activities
 
 - Functional testing
